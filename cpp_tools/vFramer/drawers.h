@@ -34,6 +34,8 @@
 #include <map>
 #include <vector>
 #include <string>
+#include <cstdint>
+#include <mutex>
 
 
 class drawerInterface : public yarp::os::PeriodicThread {
@@ -48,6 +50,22 @@ protected:
     bool yarp_publish;
     yarp::os::BufferedPort< yarp::sig::FlexImage > image_port;
     double window_size;
+    int sequence_number;
+    double data_stamp;
+
+    bool slowmo_active;
+    double slowmo_started_at;
+    double slowmo_window_sec;
+    double slowmo_timeout_sec;
+    std::uint64_t slowmo_epoch;
+
+    void syncSlowmoState();
+    void toggleGlobalSlowmo();
+    void disableGlobalSlowmo();
+    bool isGlobalSlowmoActive();
+    bool slowmoTimedOut() const;
+    virtual void onSlowmoEnter();
+    virtual void onSlowmoExit();
 
     void run() override;
     bool threadInit() override;
@@ -55,7 +73,8 @@ protected:
 
 public:
 
-    drawerInterface() : PeriodicThread(0.05){};
+    drawerInterface() : PeriodicThread(0.05), window_size(0.05), sequence_number(0), data_stamp(0.0),
+        slowmo_active(false), slowmo_started_at(0.0), slowmo_window_sec(0.002), slowmo_timeout_sec(5.0), slowmo_epoch(0) {};
     std::string drawerName();
     virtual bool initialise(const std::string &name, int height, int width, double window_size, 
                         bool yarp_publish = false, const std::string &remote = "") = 0;
@@ -67,7 +86,15 @@ class drawerInterfaceAE : public drawerInterface
 {
 protected:
     ev::window<ev::AE> input;
+    double slowmo_cursor_time;
+    bool slowmo_cursor_valid;
+    bool flush_on_resume;
+
+    ev::info readEventsForDisplay(bool use_temporal_window, double slowmo_display_window_sec = -1.0);
+    void onSlowmoEnter() override;
+    void onSlowmoExit() override;
 public:
+    drawerInterfaceAE() : drawerInterface(), slowmo_cursor_time(0.0), slowmo_cursor_valid(false), flush_on_resume(false) {}
     virtual bool initialise(const std::string &name, int height, int width, double window_size, bool yarp_publish, const std::string &remote = "") override;
     void connectToRemote() override;
     void threadRelease() override;
@@ -90,6 +117,13 @@ public:
 #include <list>
 class rtFlowDrawer : public drawerInterfaceAE {
 protected:
+    struct flowVisEvent {
+        unsigned int x;
+        unsigned int y;
+        double timestamp;
+        cv::Vec3b colour;
+    };
+
     int block_size{40};
     int max_n{80};
     int con_d{2};
@@ -107,6 +141,13 @@ protected:
     double updateImage() override;
     cv::Mat sample;
     cv::Mat sample_sparse;
+    std::deque<flowVisEvent> flow_vis_buffer;
+    std::mutex flow_vis_mutex;
+    bool flow_chunk_anchor_valid{false};
+    double flow_chunk_anchor_ts{0.0};
+    double flow_last_render_stamp{0.0};
+    void onSlowmoEnter() override;
+    void onSlowmoExit() override;
 
 public:
     rtFlowDrawer(int blk_sz, int N, int D, int con_upd, double tol, int smooth): block_size(blk_sz), max_n(N), con_d(D), con_upd(con_upd), trip_tol(tol), smooth(smooth), drawerInterfaceAE(){};

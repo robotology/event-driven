@@ -51,6 +51,7 @@ public:
             yInfo() << "--fps : frame-rate cap of display";
             yInfo() << "--yarp_publish : publish over yarp port (calibration) instead of opencv frame";
             yInfo() << "--flip : flip the image x and y";
+            yInfo() << "Keyboard controls (OpenCV windows): SPACE toggles 2ms slow-mo demo for up to 5s, ESC exits.";
             yInfo() << "======================";
             yInfo() << "--eros_kernel : kernel size for eros view";
             yInfo() << "--eros_decay  : decay rate for eros view";

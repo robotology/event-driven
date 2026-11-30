@@ -20,8 +20,17 @@
  */
 
 #include "drawers.h"
+#include <mutex>
+#include <algorithm>
 
 using namespace ev;
+
+namespace {
+std::mutex g_slowmo_mutex;
+bool g_slowmo_active = false;
+double g_slowmo_started_at = 0.0;
+std::uint64_t g_slowmo_epoch = 0;
+}
 
 // INTERFACE //
 // ========= //
@@ -32,8 +41,11 @@ std::string drawerInterface::drawerName()
 
 void drawerInterface::run()
 {
-    static int sequence_number = 0;
-    static double data_stamp = 0.0;
+    syncSlowmoState();
+    if (slowmoTimedOut()) {
+        disableGlobalSlowmo();
+        syncSlowmoState();
+    }
 
     double nds = updateImage();
     bool updated = (nds != data_stamp);
@@ -56,9 +68,75 @@ void drawerInterface::run()
         if (updated)
             cv::imshow(name, canvas);
 
-        if(cv::waitKey(1) == '\e')
+        int key = cv::waitKey(1);
+        if (key == ' ')
+            toggleGlobalSlowmo();
+        else if(key == '\e')
             askToStop();
     }
+}
+
+void drawerInterface::syncSlowmoState()
+{
+    std::uint64_t epoch;
+    bool active;
+    double started_at;
+    {
+        std::lock_guard<std::mutex> lock(g_slowmo_mutex);
+        epoch = g_slowmo_epoch;
+        active = g_slowmo_active;
+        started_at = g_slowmo_started_at;
+    }
+
+    if (epoch == slowmo_epoch)
+        return;
+
+    bool was_active = slowmo_active;
+    slowmo_active = active;
+    slowmo_started_at = started_at;
+    slowmo_epoch = epoch;
+
+    if (!was_active && slowmo_active)
+        onSlowmoEnter();
+    else if (was_active && !slowmo_active)
+        onSlowmoExit();
+}
+
+void drawerInterface::toggleGlobalSlowmo()
+{
+    std::lock_guard<std::mutex> lock(g_slowmo_mutex);
+    g_slowmo_active = !g_slowmo_active;
+    g_slowmo_started_at = g_slowmo_active ? yarp::os::Time::now() : 0.0;
+    ++g_slowmo_epoch;
+}
+
+void drawerInterface::disableGlobalSlowmo()
+{
+    std::lock_guard<std::mutex> lock(g_slowmo_mutex);
+    if (!g_slowmo_active)
+        return;
+    g_slowmo_active = false;
+    g_slowmo_started_at = 0.0;
+    ++g_slowmo_epoch;
+}
+
+bool drawerInterface::isGlobalSlowmoActive()
+{
+    std::lock_guard<std::mutex> lock(g_slowmo_mutex);
+    return g_slowmo_active;
+}
+
+bool drawerInterface::slowmoTimedOut() const
+{
+    return slowmo_active && (yarp::os::Time::now() - slowmo_started_at >= slowmo_timeout_sec);
+}
+
+void drawerInterface::onSlowmoEnter()
+{
+}
+
+void drawerInterface::onSlowmoExit()
+{
 }
 
 bool drawerInterface::threadInit()
@@ -110,6 +188,42 @@ void drawerInterfaceAE::threadRelease()
     input.stop();
 }
 
+void drawerInterfaceAE::onSlowmoEnter()
+{
+    auto stats = input.stats_all();
+    slowmo_cursor_time = stats.timestamp > 0.0 ? stats.timestamp : data_stamp;
+    slowmo_cursor_valid = true;
+    flush_on_resume = false;
+}
+
+void drawerInterfaceAE::onSlowmoExit()
+{
+    slowmo_cursor_valid = false;
+    flush_on_resume = true;
+}
+
+ev::info drawerInterfaceAE::readEventsForDisplay(bool use_temporal_window, double slowmo_display_window_sec)
+{
+    if (flush_on_resume) {
+        double live_window = window_size > 0.0 ? window_size : slowmo_window_sec;
+        input.readSlidingWinT(live_window, false);
+        flush_on_resume = false;
+    }
+
+    if (slowmo_active) {
+        if (!slowmo_cursor_valid)
+            onSlowmoEnter();
+        double slowmo_window_for_display = slowmo_display_window_sec > 0.0 ?
+            slowmo_display_window_sec : slowmo_window_sec;
+        slowmo_cursor_time += slowmo_window_sec;
+        return input.readSlidingWinT(slowmo_window_for_display, slowmo_cursor_time);
+    }
+
+    if (use_temporal_window)
+        return input.readSlidingWinT(window_size, false);
+    return input.readAll(false);
+}
+
 //    GREY   //
 // ========= //
 inline void draw_grey(const AE &v, cv::Mat &canvas) 
@@ -132,7 +246,7 @@ double greyDrawer::updateImage()
         canvas = grey;
 
     //get new events
-    ev::info inf = input.readSlidingWinT(window_size, false);
+    ev::info inf = readEventsForDisplay(true, window_size);
 
     //paint the events onto the canvas
     for (auto &v : input)
@@ -159,7 +273,7 @@ double isoDrawer::updateImage()
         canvas.setTo(white);
     }
 
-    ev::info inf = input.readSlidingWinT(window_size, false);
+    ev::info inf = readEventsForDisplay(true, window_size);
     int step = inf.count / max_events_to_draw; // a maximum of events to draw
 
     canvas.setTo(white);
@@ -178,7 +292,7 @@ double blackDrawer::updateImage()
     else
         canvas = black;
 
-    ev::info inf = input.readSlidingWinT(window_size, false);
+    ev::info inf = readEventsForDisplay(true);
 
     for (auto &v : input)
         canvas.at<cv::Vec3b>(v.y, v.x) = white;
@@ -200,6 +314,21 @@ bool rtFlowDrawer::initialise(const std::string &name, int height, int width, do
     return drawerInterfaceAE::initialise(name, height, width, window_size, yarp_publish, remote);
 }
 
+void rtFlowDrawer::onSlowmoEnter()
+{
+    drawerInterfaceAE::onSlowmoEnter();
+    std::lock_guard<std::mutex> lock(flow_vis_mutex);
+    flow_chunk_anchor_valid = false;
+}
+
+void rtFlowDrawer::onSlowmoExit()
+{
+    drawerInterfaceAE::onSlowmoExit();
+    std::lock_guard<std::mutex> lock(flow_vis_mutex);
+    flow_vis_buffer.clear();
+    flow_chunk_anchor_valid = false;
+}
+
 void rtFlowDrawer::updateFlowBuffer()
 {
     input.readPacket(true);
@@ -218,13 +347,27 @@ void rtFlowDrawer::updateEvents()
         auto this_inf = input.readAll(true);
         if(input.isStopping())
             break;
+
+        bool slowmo_now = isGlobalSlowmoActive();
+        std::vector<flowVisEvent> buffered_events;
+        if(slowmo_now)
+            buffered_events.reserve(this_inf.count);
         
         inf.duration += this_inf.duration*0.3; 
         
         double tic = yarp::os::Time::now();
         for (auto v = input.begin(); v != input.end(); v++) {
             zrt_flow.add(v->x, v->y, v.timestamp());
-            sample_sparse.at<cv::Vec3b>(v->y, v->x) = white - sample.at<cv::Vec3b>(v->y, v->x);
+            cv::Vec3b colour = white - sample.at<cv::Vec3b>(v->y, v->x);
+            if(slowmo_now)
+                buffered_events.push_back({v->x, v->y, v.timestamp(), colour});
+            else
+                sample_sparse.at<cv::Vec3b>(v->y, v->x) = colour;
+        }
+
+        if(slowmo_now && !buffered_events.empty()) {
+            std::lock_guard<std::mutex> lock(flow_vis_mutex);
+            flow_vis_buffer.insert(flow_vis_buffer.end(), buffered_events.begin(), buffered_events.end());
         }
         proc_time += (yarp::os::Time::now() - tic)*0.3;
         inf.count += this_inf.count*0.3;
@@ -238,14 +381,44 @@ double rtFlowDrawer::updateImage()
     if(canvas.empty())
         canvas = cv::Mat(cv::Size(img_size.width, img_size.height), CV_8UC3);
 
+    bool rendered_chunk = true;
+    if(slowmo_active) {
+        std::lock_guard<std::mutex> lock(flow_vis_mutex);
+        if(!flow_vis_buffer.empty()) {
+            if(!flow_chunk_anchor_valid) {
+                flow_chunk_anchor_ts = flow_vis_buffer.front().timestamp;
+                flow_chunk_anchor_valid = true;
+            }
+
+            double chunk_end = flow_chunk_anchor_ts + slowmo_window_sec;
+            while(!flow_vis_buffer.empty() && flow_vis_buffer.front().timestamp <= chunk_end) {
+                auto &e = flow_vis_buffer.front();
+                sample_sparse.at<cv::Vec3b>(e.y, e.x) = e.colour;
+                flow_vis_buffer.pop_front();
+            }
+            flow_chunk_anchor_ts = chunk_end;
+        } else {
+            flow_chunk_anchor_valid = false;
+            rendered_chunk = false;
+        }
+    }
+
+    if(slowmo_active && !rendered_chunk)
+        return flow_last_render_stamp;
+
     sample_sparse.copyTo(canvas);
     sample_sparse = white;
 
     static int bar_h = img_size.height/2 - 20;
 
-    int pix_rate = (int)(bar_h * (inf.count / inf.duration) / 50.0e6);
+    double duration_safe = std::max(inf.duration, 1.0e-9);
+    double packets_safe = std::max(packets, 1.0e-9);
+    double rate_safe = std::max(rate, 1.0e-9);
+    double events_per_second = inf.count / duration_safe;
+
+    int pix_rate = std::clamp((int)(bar_h * events_per_second / 50.0e6), 0, bar_h);
     cv::rectangle(canvas, {10, 10+bar_h-pix_rate, 20, pix_rate}, blue, cv::FILLED);
-    int pix_late = (int)(bar_h * proc_time / (packets * 0.005)); //0.01 is 10 ms
+    int pix_late = std::clamp((int)(bar_h * proc_time / (packets_safe * 0.005)), 0, bar_h); //0.01 is 10 ms
     cv::rectangle(canvas, {10, img_size.height/2+10 + bar_h-pix_late, 20, pix_late}, orange, cv::FILLED);
 
     cv::rectangle(canvas, {10, 10, 20, bar_h}, {0, 0, 0}, 2);
@@ -260,13 +433,14 @@ double rtFlowDrawer::updateImage()
     for(int i = img_size.height/2+10; i < img_size.height/2+10+bar_h; i+=bar_h/5)
         cv::line(canvas, {10, i}, {30, i}, {0, 0, 0});
 
-    yInfo() << int(inf.duration * 1.0e6 / packets) << "us|" << int(1.0/rate) << "hz|" << packets << " packets|" << inf.count / inf.duration << "events/second";
+    yInfo() << int(inf.duration * 1.0e6 / packets_safe) << "us|" << int(1.0/rate_safe) << "hz|" << packets << " packets|" << events_per_second << "events/second";
     inf.duration *= 0.7;
     inf.count *= 0.7;
     packets *= 0.7;
     proc_time *= 0.7;
  
-    return inf.timestamp;//::os::Time::now();//inf.timestamp;
+    flow_last_render_stamp = inf.timestamp;
+    return flow_last_render_stamp;//::os::Time::now();//inf.timestamp;
 }
 
 void rtFlowDrawer::threadRelease()
@@ -289,7 +463,7 @@ double erosDrawer::updateImage()
     if(canvas.empty())
         canvas = cv::Mat(img_size, CV_8UC3);
 
-    ev::info inf = input.readAll(false);
+    ev::info inf = readEventsForDisplay(false);
 
     for (auto &v : input)
         EROS_vis.update(v.x, v.y);
@@ -372,7 +546,7 @@ double cornerDrawer::updateImage()
     else
         canvas = white;
 
-    ev::info inf = input.readAll(false);
+    ev::info inf = readEventsForDisplay(false);
 
     cd.detect<window<AE>::iterator>(input.begin(), input.end(), corner_q);
 
@@ -403,7 +577,7 @@ double aedsaeDrawer::updateImage()
     if(canvas.empty())
         canvas = cv::Mat(img_size, CV_8UC3);
 
-    ev::info inf = input.readAll(false);
+    ev::info inf = readEventsForDisplay(false);
 
     for(auto v = input.begin(); v != input.end(); v++)
         aedsae.update(v->x, v->y, v.timestamp(), v->p);
@@ -427,7 +601,7 @@ double chainsaeDrawer::updateImage()
     if(canvas.empty())
         canvas = cv::Mat(img_size, CV_8UC3);
 
-    ev::info inf = input.readAll(false);
+    ev::info inf = readEventsForDisplay(false);
 
     for(auto v = input.begin(); v != input.end(); v++)
         chainsae.update(v->x, v->y, v.timestamp(), v->p);
@@ -451,7 +625,7 @@ double aaeDrawer::updateImage()
     if(canvas.empty())
         canvas = cv::Mat(img_size, CV_8UC3);
 
-    ev::info inf = input.readAll();
+    ev::info inf = readEventsForDisplay(false);
 
     for(auto v = input.begin(); v != input.end(); v++)
         aae.update(v->x, v->y, v.timestamp(), v->p);
